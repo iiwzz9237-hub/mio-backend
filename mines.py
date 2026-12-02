@@ -119,7 +119,7 @@ def latest_round(cur, uid):
     return cur.fetchone()
 
 
-def snapshot(enabled, balance_cap, hand=None, withdrawal_pending=False):
+def snapshot(enabled, balance_cap, hand=None, withdrawal_pending=False, balance=None):
     visible = None
     if hand:
         active = hand['status'] == 'active'
@@ -131,7 +131,7 @@ def snapshot(enabled, balance_cap, hand=None, withdrawal_pending=False):
         if not active:
             visible['bombs'] = hand['bombs']
     return jsonify(ok=True, play_enabled=enabled, entry_limit=ENTRY_LIMIT, balance_cap=balance_cap,
-                   withdrawal_pending=withdrawal_pending, round=visible)
+                   withdrawal_pending=withdrawal_pending, round=visible, balance=balance)
 
 
 def start(cur, account, hand, body):
@@ -213,7 +213,7 @@ def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
             hand = latest_round(cur, user['id']) if ready else None
             pending = (automatic_withdrawal_pending(cur, user['id']) or
                        manual_withdrawal_pending(cur, user['id']))
-            return snapshot(enabled, balance_cap, hand, pending)
+            return snapshot(enabled, balance_cap, hand, pending, int(account["balance"] or 0))
 
     @routes.post('/<action>')
     @authenticated
@@ -238,7 +238,8 @@ def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
                 if receipt['command'] != record:
                     raise MinesError('request_conflict')
                 return snapshot(enabled, balance_cap, hand,
-                                automatic_withdrawal_pending(cur, uid) or manual_withdrawal_pending(cur, uid))
+                                automatic_withdrawal_pending(cur, uid) or manual_withdrawal_pending(cur, uid),
+                                int(account["balance"] or 0))
 
             if action == 'start' and (account['balance'] or 0) >= ENTRY_LIMIT:
                 raise MinesError('entry_limit')
@@ -255,5 +256,7 @@ def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
                 INSERT INTO freemeowie_mines_shared.requests (user_id, request_id, command, round_id)
                 VALUES (%s,%s,%s,%s)
             """, (uid, body['request_id'], Json(record), hand_id))
-            return snapshot(enabled, balance_cap, latest_round(cur, uid))
+            updated = get_user_row(cur, uid)
+            return snapshot(enabled, balance_cap, latest_round(cur, uid),
+                            balance=int(updated["balance"] or 0))
     return routes
