@@ -36,6 +36,7 @@ def validate_command(action, body):
         'start': {'stake', 'bomb_count', 'previous_round'},
         'reveal': {'round_id', 'opened_count', 'tile'},
         'collect': {'round_id', 'opened_count'},
+        'leave': {'round_id', 'opened_count'},
     }
     if action not in fields:
         raise MinesError('unknown_action', 404)
@@ -114,7 +115,8 @@ def manual_withdrawal_pending(cur, uid):
 # Scalar subquery returns SQL NULL when the account has no rounds.
 _LATEST_HAND = """
     (SELECT row_to_json(r) FROM (
-        SELECT id, status, stake, bombs, opened, payout
+        SELECT id, status, stake, bombs, opened, payout,
+               expires_at <= clock_timestamp() AS expired
         FROM freemeowie_mines_shared.rounds WHERE user_id = %(uid)s
         ORDER BY started_at DESC, id DESC LIMIT 1
     ) AS r)
@@ -170,7 +172,9 @@ def play(cur, account, hand, action, body, balance_cap):
         raise MinesError('round_changed')
     opened = list(hand['opened'])
     status = 'active'
-    if action == 'collect':
+    if action == 'leave' and not opened:
+        status = 'cancelled'
+    elif action in ('collect', 'leave'):
         if not opened:
             raise MinesError('choose_first')
         status = 'collected'
@@ -186,16 +190,31 @@ def play(cur, account, hand, action, body, balance_cap):
                 status = 'won'
 
     payout = 0
-    if status in ('collected', 'won'):
-        gross = gross_payout(hand['stake'], len(hand['bombs']), len(opened))
+    if status in ('collected', 'won', 'cancelled'):
+        gross = (hand['stake'] if status == 'cancelled' else
+                 gross_payout(hand['stake'], len(hand['bombs']), len(opened)))
+        if status == 'cancelled' and gross + (account['balance'] or 0) > balance_cap:
+            raise MinesError('refund_capacity')
         payout = min(gross, max(0, balance_cap - (account['balance'] or 0)))
         cur.execute("UPDATE users SET balance = COALESCE(balance,0) + %s WHERE user_id = %s",
                     (payout, account['user_id']))
     cur.execute("""
         UPDATE freemeowie_mines_shared.rounds SET opened = %s, status = %s, payout = %s,
+               expires_at = clock_timestamp() + interval '15 minutes',
                ended_at = CASE WHEN %s THEN clock_timestamp() ELSE NULL END WHERE id = %s
     """, (opened, status, payout, status != 'active', hand['id']))
     return str(hand['id'])
+
+
+def expire_mine(cur, uid, get_user_row, balance_cap):
+    account = get_user_row(cur, uid, lock=True)
+    state = account_and_round(cur, uid)
+    hand = state['hand']
+    if (hand and hand['status'] == 'active' and hand['expired']
+            and not automatic_withdrawal_pending(cur, uid) and not manual_withdrawal_pending(cur, uid)):
+        play(cur, account, hand, 'leave', dict(round_id=hand['id'], opened_count=len(hand['opened'])), balance_cap)
+        return account_and_round(cur, uid)
+    return state
 
 
 def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
@@ -223,6 +242,9 @@ def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
             hand = account.get('hand')
             pending = (automatic_withdrawal_pending(cur, user['id']) or
                        manual_withdrawal_pending(cur, user['id']))
+            if hand and hand['status'] == 'active' and hand['expired'] and not pending:
+                account = expire_mine(cur, uid, get_user_row, balance_cap)
+                hand = account['hand']
             return snapshot(enabled, balance_cap, hand, pending, int(account["balance"] or 0))
 
     @routes.post('/<action>')
@@ -260,6 +282,9 @@ def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
             # Disabling new rounds must not strand a previously paid round.
             if automatic_withdrawal_pending(cur, uid) or manual_withdrawal_pending(cur, uid):
                 raise MinesError('withdrawal_pending')
+            if hand and hand['status'] == 'active' and hand['expired'] and action != 'leave':
+                play(cur, account, hand, 'leave', dict(round_id=hand['id'], opened_count=len(hand['opened'])), balance_cap)
+                return jsonify(ok=False, error='round_changed'), 409
             if action == 'start':
                 hand_id = start(cur, account, hand, body)
             else:

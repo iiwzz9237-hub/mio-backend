@@ -24,7 +24,8 @@ from psycopg2.extras import RealDictCursor, Json
 from flask import Flask, g, has_request_context, request, jsonify
 from flask_cors import CORS
 
-from mines import mines_blueprint
+from mines import MinesError, expire_mine, mines_blueprint
+from barrels import barrels_blueprint, expire_barrel
 
 
 # ================= CONFIG =================
@@ -1450,12 +1451,12 @@ def doz_save_round(cur, user_id, round_data):
 
 # ================= DOZ API =================
 
-def handle_doz(user, action):
+def handle_doz(user, action, *, maintenance=False):
     # پیش از هرگونه INSERT یا SELECT مربوط به دوز،
     # جدول‌های لازم آماده و تراکنش ساخت آن‌ها commit می‌شود.
     ensure_doz_database()
 
-    body = json_body()
+    body = {} if maintenance else json_body()
     user_id = user["id"]
 
     with db_transaction() as cur:
@@ -1493,7 +1494,7 @@ def handle_doz(user, action):
 
         if series["round_id"]:
             cur.execute("""
-                SELECT data
+                SELECT data, updated_at
                 FROM mio_doz_rounds
                 WHERE id=%s AND user_id=%s
             """, (series["round_id"], user_id))
@@ -1545,7 +1546,25 @@ def handle_doz(user, action):
                 "error": error,
             }), status
 
-        if action == "status":
+        active = round_data and round_data["phase"] != "finished"
+        expired = active and stored["updated_at"].timestamp() + 900 <= now
+        if expired or action == "leave":
+            if active and not expired and (
+                body.get("round_id") != round_data["id"] or body.get("version") != round_data["version"]
+            ):
+                return fail("doz_round_changed")
+            if active:
+                round_data.update(phase="finished", outcome="cancelled", reward=0, nominal_reward=0)
+                round_data["version"] += 1
+                doz_save_round(cur, user_id, round_data)
+                series["round_id"] = None
+                if series["used"] == DOZ_SERIES_SIZE:
+                    series["reset_at"] = now + DOZ_COOLDOWN_SECONDS
+                doz_save_series(cur, user_id, series)
+                round_data = None
+            if action not in {"leave","status"} and not maintenance:
+                return fail("doz_round_changed")
+        if action in {"status", "leave"} or maintenance:
             return jsonify(snapshot())
 
         if action == "start":
@@ -1783,14 +1802,49 @@ def api_doz_action(user, action):
     return handle_doz(user, action)
 
 
+app.register_blueprint(barrels_blueprint(authenticated, db_transaction, get_user_row, BALANCE_CAP))
 app.register_blueprint(mines_blueprint(authenticated, db_transaction, get_user_row, BALANCE_CAP))
 
 
 # ================= STARTUP =================
 
+def expire_games():
+    """One bounded-lifetime scheduler invocation. Every decision is rechecked under lock."""
+    ensure_doz_database()
+    with db_transaction() as cur:
+        cur.execute("""
+            SELECT 'mines' AS game,user_id FROM freemeowie_mines_shared.rounds
+              WHERE status='active' AND expires_at <= now()
+            UNION ALL SELECT 'barrels',user_id FROM freemeowie_mines_shared.barrels
+              WHERE status='active' AND expires_at <= now()
+            UNION ALL SELECT 'doz',user_id FROM mio_doz_rounds
+              WHERE data->>'phase' IN ('playing','rps') AND updated_at <= now() - interval '15 minutes'
+        """)
+        due = cur.fetchall()
+    failed = False
+    for row in due:
+        try:
+            if row['game'] == 'doz':
+                handle_doz({'id': row['user_id']}, 'status', maintenance=True)
+            else:
+                settle = expire_mine if row['game'] == 'mines' else expire_barrel
+                with db_transaction() as cur:
+                    settle(cur, row['user_id'], get_user_row, BALANCE_CAP)
+        except MinesError as error:
+            app.logger.warning("Deferred expired %s round: %s", row['game'], error.code)
+        except psycopg2.Error:
+            app.logger.exception("Failed to settle expired %s round", row['game'])
+            failed = True
+    return not failed
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--init-db"]:
         init_database()
+
+    elif sys.argv[1:] == ["--expire-games"]:
+        with app.app_context():
+            sys.exit(0 if expire_games() else 1)
 
     elif not sys.argv[1:]:
         init_database()
@@ -1801,4 +1855,4 @@ if __name__ == "__main__":
         )
 
     else:
-        raise SystemExit("Usage: python server.py [--init-db]")
+        raise SystemExit("Usage: python server.py [--init-db | --expire-games]")
