@@ -95,10 +95,6 @@ def barrels_blueprint(authenticated, db_transaction, get_user_row, cap):
                 raise MinesError('not_started', 403)
             hand = latest(cur, uid)
             enabled = os.environ.get('BARRELS_ENABLED', '1') == '1'
-            if enabled:
-                cur.execute("""SELECT EXISTS (SELECT FROM freemeowie_mines_shared.barrel_access
-                               WHERE user_id=%s AND valid_until > clock_timestamp()) AS allowed""", (uid,))
-                enabled = cur.fetchone()['allowed']
             def snapshot():
                 visible = {k: hand[k] for k in ('id','status','stake','level','picked','payout')} if hand else None
                 return jsonify(ok=True, round=visible, balance=int(account['balance'] or 0),
