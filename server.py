@@ -4,6 +4,7 @@ import sys
 import json
 import time
 import math
+import logging
 import uuid
 import hmac
 import secrets
@@ -13,13 +14,14 @@ from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import wraps, lru_cache
-from threading import Lock
+from threading import Condition, Lock
 from urllib.parse import parse_qsl
 
 import psycopg2
+from psycopg2.extensions import TRANSACTION_STATUS_IDLE
 from psycopg2.extras import RealDictCursor, Json
 
-from flask import Flask, request, jsonify
+from flask import Flask, g, has_request_context, request, jsonify
 from flask_cors import CORS
 
 from mines import mines_blueprint
@@ -44,6 +46,7 @@ if not BOT_TOKEN:
 
 app = Flask(__name__)
 CORS(app)
+app.logger.setLevel(logging.INFO)
 
 IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
@@ -86,28 +89,145 @@ else:
 
 # ================= DATABASE =================
 
+# The queue holds one slot per permitted connection. An empty slot opens on demand.
+DB_POOL_SIZE = int(os.environ.get("DB_POOL_SIZE", "1"))
+if not 1 <= DB_POOL_SIZE <= 8:
+    raise RuntimeError("DB_POOL_SIZE must be between 1 and 8")
+
+
+class ConnectionPool:
+    def __init__(self, size):
+        self.available = [None] * size
+        self.condition = Condition()
+
+    def take(self):
+        with self.condition:
+            if not self.condition.wait_for(lambda: self.available, timeout=3):
+                raise psycopg2.OperationalError("Database pool wait timed out")
+            return self.available.pop()
+
+    def put(self, connection):
+        with self.condition:
+            self.available.append(connection)
+            self.condition.notify()
+
+    def close_idle(self):
+        # Gunicorn forks from its idle master, including with --preload.
+        with self.condition:
+            for index, connection in enumerate(self.available):
+                if connection is not None:
+                    connection.close()
+                    self.available[index] = None
+
+
+_pool = ConnectionPool(DB_POOL_SIZE)
+
+
+def _reset_worker_pool():
+    global _pool
+    _pool = ConnectionPool(DB_POOL_SIZE)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(before=lambda: _pool.close_idle(), after_in_child=_reset_worker_pool)
+
+
+@app.before_request
+def start_request_timer():
+    g.request_started = time.perf_counter()
+    g.db_times = dict(acquire_ms=0.0, query_ms=0.0, commit_ms=0.0)
+    g.query_count = 0
+
+
+@app.after_request
+def log_request_time(response):
+    elapsed = (time.perf_counter() - g.request_started) * 1000
+    action = (request.view_args or {}).get("action")
+    if action not in {"start", "reveal", "collect", "rps", "move"}:
+        action = "-"
+    app.logger.info(
+        "request_timing pid=%d endpoint=%s action=%s status=%d queries=%d "
+        "acquire_ms=%.2f query_ms=%.2f commit_ms=%.2f total_ms=%.2f",
+        os.getpid(), request.endpoint or "-", action, response.status_code,
+        g.query_count, g.db_times["acquire_ms"], g.db_times["query_ms"],
+        g.db_times["commit_ms"], elapsed,
+    )
+    return response
+
+
+@contextmanager
+def _measure_db(field):
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        if has_request_context() and "db_times" in g:
+            g.db_times[field] += (time.perf_counter() - started) * 1000
+            if field == "query_ms":
+                g.query_count += 1
+
+
+class TimedCursor(RealDictCursor):
+    def execute(self, query, vars=None):
+        with _measure_db("query_ms"):
+            return super().execute(query, vars)
+
+
 @contextmanager
 def db_transaction(statement_timeout_ms=10000, lock_timeout_ms=3000):
-    connection = psycopg2.connect(
-        DATABASE_URL,
-        connect_timeout=5,
-        application_name="mio-backend",
-    )
-
+    with _measure_db("acquire_ms"):
+        connection = _pool.take()
+    reusable = False
     try:
-        with connection:
-            with connection.cursor(cursor_factory=RealDictCursor) as cur:
+        while True:
+            reused = connection is not None and not connection.closed
+            if not reused:
+                with _measure_db("acquire_ms"):
+                    connection = psycopg2.connect(
+                        DATABASE_URL, connect_timeout=5, application_name="mio-backend",
+                    )
+            try:
+                cur = connection.cursor(cursor_factory=TimedCursor)
                 cur.execute(
-                    "SELECT set_config('statement_timeout', %s, true)",
-                    (f"{statement_timeout_ms}ms",),
+                    "SELECT set_config('statement_timeout', %s, true), "
+                    "set_config('lock_timeout', %s, true)",
+                    (f"{statement_timeout_ms}ms", f"{lock_timeout_ms}ms"),
                 )
-                cur.execute(
-                    "SELECT set_config('lock_timeout', %s, true)",
-                    (f"{lock_timeout_ms}ms",),
-                )
+                break
+            except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                # The setup query is also the liveness check. No caller SQL has run.
+                if not reused or not connection.closed:
+                    raise
+                connection.close()
+                connection = None
+
+        try:
+            with cur:
                 yield cur
+        except BaseException:
+            if not connection.closed:
+                connection.rollback()
+                reusable = True
+            raise
+
+        try:
+            with _measure_db("commit_ms"):
+                connection.commit()
+            reusable = True
+        except BaseException:
+            # The acknowledgement may have been lost. Never replay the transaction.
+            app.logger.warning("Database commit failed, discarding connection")
+            raise
     finally:
-        connection.close()
+        returned = None
+        try:
+            if (connection is not None and reusable and not connection.closed
+                    and connection.get_transaction_status() == TRANSACTION_STATUS_IDLE):
+                returned = connection
+            elif connection is not None:
+                connection.close()
+        finally:
+            _pool.put(returned)
 
 
 def init_database():
@@ -371,7 +491,8 @@ def ensure_doz_database():
 
 @app.errorhandler(psycopg2.Error)
 def database_error(error):
-    app.logger.exception("Database operation failed")
+    app.logger.warning("Database operation failed type=%s sqlstate=%s",
+                       type(error).__name__, error.pgcode or "-")
 
     return jsonify({
         "ok": False,
@@ -696,22 +817,20 @@ def withdrawal_payload(cur, row):
 # ================= WITHDRAW TOTAL / NOTIFICATIONS =================
 
 def get_withdrawn_today(cur, user_id):
-    now = database_now(cur).astimezone(IRAN_TZ)
-    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    day_end = day_start + timedelta(days=1)
-
+    # IRAN_TZ is the existing fixed offset. Capture the DB clock once, even at midnight.
     cur.execute("""
+        WITH bounds AS (
+            SELECT EXTRACT(EPOCH FROM (
+                date_trunc('day', clock_timestamp() AT TIME ZONE %s::interval)
+                AT TIME ZONE %s::interval
+            ))::double precision AS day_start
+        )
         SELECT COALESCE(SUM(amount), 0) AS total
-        FROM withdraw_queue
-        WHERE user_id=%s
-            AND status=2
-            AND completed_time >= %s
-            AND completed_time < %s
-    """, (
-        user_id,
-        day_start.timestamp(),
-        day_end.timestamp(),
-    ))
+        FROM withdraw_queue CROSS JOIN bounds
+        WHERE user_id=%s AND status=2
+            AND completed_time >= day_start
+            AND completed_time < day_start + 86400
+    """, (IRAN_TZ.utcoffset(None), IRAN_TZ.utcoffset(None), user_id))
 
     return int(cur.fetchone()["total"])
 
@@ -1347,20 +1466,24 @@ def handle_doz(user, action):
 
         now = database_now(cur).timestamp()
 
-        cur.execute("""
-            INSERT INTO mio_doz_sessions (user_id, data)
-            VALUES (%s, %s)
-            ON CONFLICT (user_id) DO NOTHING
-        """, (user_id, Json(doz_new_series())))
-
-        cur.execute("""
-            SELECT data
-            FROM mio_doz_sessions
-            WHERE user_id=%s
-            FOR UPDATE
-        """, (user_id,))
-
-        series = cur.fetchone()["data"]
+        session_query = """
+            SELECT data FROM mio_doz_sessions WHERE user_id=%s FOR UPDATE
+        """
+        cur.execute(session_query, (user_id,))
+        session = cur.fetchone()
+        if session is None:
+            cur.execute("""
+                INSERT INTO mio_doz_sessions (user_id, data)
+                VALUES (%s, %s)
+                ON CONFLICT (user_id) DO NOTHING
+                RETURNING data
+            """, (user_id, Json(doz_new_series())))
+            session = cur.fetchone()
+            if session is None:
+                # A concurrent creator won the unique key. Lock its committed row.
+                cur.execute(session_query, (user_id,))
+                session = cur.fetchone()
+        series = session["data"]
 
         if series["reset_at"] is not None and now >= series["reset_at"]:
             series = doz_new_series()

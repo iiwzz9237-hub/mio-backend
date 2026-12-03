@@ -111,11 +111,20 @@ def manual_withdrawal_pending(cur, uid):
     return cur.fetchone()['pending']
 
 
-def latest_round(cur, uid):
-    cur.execute("""
-        SELECT * FROM freemeowie_mines_shared.rounds WHERE user_id = %s
+# Scalar subquery returns SQL NULL when the account has no rounds.
+_LATEST_HAND = """
+    (SELECT row_to_json(r) FROM (
+        SELECT id, status, stake, bombs, opened, payout
+        FROM freemeowie_mines_shared.rounds WHERE user_id = %(uid)s
         ORDER BY started_at DESC, id DESC LIMIT 1
-    """, (uid,))
+    ) AS r)
+"""
+
+
+def account_and_round(cur, uid):
+    cur.execute(f"""
+        SELECT balance, {_LATEST_HAND} AS hand FROM users WHERE user_id = %(uid)s
+    """, {'uid': uid})
     return cur.fetchone()
 
 
@@ -205,12 +214,13 @@ def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
     @authenticated
     def status(user):
         with db_transaction() as cur:
-            account = get_user_row(cur, user['id'])
+            uid = user['id']
+            ready = schema_ready(cur)
+            account = account_and_round(cur, uid) if ready else get_user_row(cur, uid)
             if not account:
                 raise MinesError('not_started', 403)
-            ready = schema_ready(cur)
             enabled = new_rounds_enabled() and ready
-            hand = latest_round(cur, user['id']) if ready else None
+            hand = account.get('hand')
             pending = (automatic_withdrawal_pending(cur, user['id']) or
                        manual_withdrawal_pending(cur, user['id']))
             return snapshot(enabled, balance_cap, hand, pending, int(account["balance"] or 0))
@@ -229,13 +239,15 @@ def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
             if not schema_ready(cur):
                 raise MinesError('read_only', 403)
             enabled = new_rounds_enabled()
-            hand = latest_round(cur, uid)
-            cur.execute("""
-                SELECT command FROM freemeowie_mines_shared.requests WHERE user_id = %s AND request_id = %s
-            """, (uid, body['request_id']))
-            receipt = cur.fetchone()
-            if receipt:
-                if receipt['command'] != record:
+            cur.execute(f"""
+                SELECT {_LATEST_HAND} AS hand,
+                       (SELECT command FROM freemeowie_mines_shared.requests
+                        WHERE user_id = %(uid)s AND request_id = %(request_id)s) AS receipt
+            """, {'uid': uid, 'request_id': body['request_id']})
+            state = cur.fetchone()
+            hand, receipt = state['hand'], state['receipt']
+            if receipt is not None:
+                if receipt != record:
                     raise MinesError('request_conflict')
                 return snapshot(enabled, balance_cap, hand,
                                 automatic_withdrawal_pending(cur, uid) or manual_withdrawal_pending(cur, uid),
@@ -256,7 +268,7 @@ def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
                 INSERT INTO freemeowie_mines_shared.requests (user_id, request_id, command, round_id)
                 VALUES (%s,%s,%s,%s)
             """, (uid, body['request_id'], Json(record), hand_id))
-            updated = get_user_row(cur, uid)
-            return snapshot(enabled, balance_cap, latest_round(cur, uid),
+            updated = account_and_round(cur, uid)
+            return snapshot(enabled, balance_cap, updated['hand'],
                             balance=int(updated["balance"] or 0))
     return routes
