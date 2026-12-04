@@ -8,7 +8,7 @@ from flask import Blueprint, jsonify, request
 from psycopg2.extras import Json
 
 
-ENTRY_LIMIT = 380_000
+ENTRY_LIMIT = 480_000
 rng = SystemRandom()
 
 

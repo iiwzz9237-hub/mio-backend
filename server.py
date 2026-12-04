@@ -24,7 +24,8 @@ from psycopg2.extras import RealDictCursor, Json
 from flask import Flask, g, has_request_context, request, jsonify
 from flask_cors import CORS
 
-from mines import MinesError, expire_mine, mines_blueprint
+from mines import (MinesError, automatic_withdrawal_pending, expire_mine, is_uuid,
+                   manual_withdrawal_pending, mines_blueprint)
 from barrels import barrels_blueprint, expire_barrel
 
 
@@ -51,6 +52,7 @@ app.logger.setLevel(logging.INFO)
 
 IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
+GAME_REWARD_AMOUNT = 20000
 BALANCE_CAP = 500000
 DAILY_AMOUNT = 340000
 DAILY_BALANCE_CAP = BALANCE_CAP
@@ -142,6 +144,8 @@ def start_request_timer():
 
 @app.after_request
 def log_request_time(response):
+    if request.endpoint in {"api_user", "claim_game_reward"}:
+        response.headers["Cache-Control"] = "private, no-store"
     elapsed = (time.perf_counter() - g.request_started) * 1000
     action = (request.view_args or {}).get("action")
     if action not in {"start", "reveal", "collect", "rps", "move"}:
@@ -956,11 +960,89 @@ def health():
     return jsonify({"status": "ok", "service": "mio-backend"})
 
 
+def reward_account(cur, uid):
+    # Include the indexed latest receipt in the existing account read.
+    cur.execute("""
+        SELECT u.balance, u.daily_mio, statement_timestamp() AS db_now,
+               last.claimed_at, last.request_id::text AS last_claim_id
+        FROM users u LEFT JOIN LATERAL (
+            SELECT claimed_at, request_id FROM freemeowie_mines_shared.game_reward_claims
+            WHERE user_id=u.user_id ORDER BY claimed_at DESC LIMIT 1
+        ) last ON true WHERE u.user_id=%s
+    """, (uid,))
+    return cur.fetchone()
+
+
+def reward_status(row):
+    last = row['claimed_at']
+    return dict(server_now=int(row['db_now'].timestamp() * 1000),
+                next_claim_at=math.ceil((last + timedelta(hours=24)).timestamp() * 1000) if last else 0,
+                last_claim_id=row['last_claim_id'])
+
+
+@app.post("/api/game-reward/claim")
+@authenticated
+def claim_game_reward(user):
+    body = json_body()
+    rid = body.get('request_id')
+    if set(body) != {'request_id'} or not is_uuid(rid):
+        return jsonify(ok=False, error='invalid_request_id'), 400
+
+    uid = user['id']
+    with db_transaction() as cur:
+        if not get_user_row(cur, uid, lock=True):
+            return jsonify(ok=False, error='not_started'), 403
+        row = reward_account(cur, uid)
+        status = reward_status(row)
+        wallet = dict(balance=user_balance(row), game_reward=status)
+
+        cur.execute("""SELECT 1 FROM freemeowie_mines_shared.game_reward_claims
+                       WHERE user_id=%s AND request_id=%s""", (uid, rid))
+        if cur.fetchone():
+            return jsonify(ok=True, claim_id=rid, replayed=True, **wallet)
+        if row['balance'] != 0:
+            return jsonify(ok=False, error='nonzero_balance', **wallet), 409
+        if row['claimed_at'] and row['db_now'] < row['claimed_at'] + timedelta(hours=24):
+            return jsonify(ok=False, error='cooldown', **wallet), 409
+
+        if automatic_withdrawal_pending(cur, uid) or manual_withdrawal_pending(cur, uid):
+            return jsonify(ok=False, error='withdrawal_pending', **wallet), 409
+        cur.execute("""
+            SELECT EXISTS (SELECT 1 FROM withdraw_queue q WHERE user_id=%s AND status=2
+                AND amount > 0 AND (to_jsonb(q)->>'mio_auto_settled') IS DISTINCT FROM 'false')
+                OR EXISTS (
+                    SELECT 1 FROM public.mio_manual_withdrawals
+                    WHERE user_id=%s
+                    AND status='completed' AND amount>0
+                ) AS withdrawn,
+                EXISTS (SELECT 1 FROM freemeowie_mines_shared.rounds WHERE user_id=%s AND status='active')
+                OR EXISTS (SELECT 1 FROM freemeowie_mines_shared.barrels WHERE user_id=%s AND status='active')
+                AS stake_in_play
+        """, (uid, uid, uid, uid))
+        checks = cur.fetchone()
+        if not checks['withdrawn']:
+            return jsonify(ok=False, error='no_withdrawal', **wallet), 409
+        if checks['stake_in_play']:
+            # A full-wallet stake temporarily looks like an empty wallet.
+            # The normal game exit or expiry worker settles it, under this same lock.
+            return jsonify(ok=False, error='round_pending', **wallet), 409
+
+        cur.execute("""INSERT INTO freemeowie_mines_shared.game_reward_claims
+                       (user_id, request_id, amount) VALUES (%s,%s,%s) RETURNING claimed_at""",
+                    (uid, rid, GAME_REWARD_AMOUNT))
+        claimed_at = cur.fetchone()['claimed_at']
+        cur.execute("UPDATE users SET balance=balance+%s WHERE user_id=%s RETURNING balance",
+                    (GAME_REWARD_AMOUNT, uid))
+        balance = cur.fetchone()['balance']
+        row.update(claimed_at=claimed_at, db_now=claimed_at, last_claim_id=rid)
+        return jsonify(ok=True, replayed=False, claim_id=rid, balance=balance, game_reward=reward_status(row))
+
+
 @app.route("/api/user")
 @authenticated
 def api_user(user):
     with db_transaction() as cur:
-        row = get_user_row(cur, user["id"])
+        row = reward_account(cur, user["id"])
 
         if not row:
             return jsonify({
@@ -977,6 +1059,7 @@ def api_user(user):
 
         return jsonify({
             "balance": user_balance(row),
+            "game_reward": reward_status(row),
             "daily_enabled": row["daily_mio"] == 1,
             "notifications": get_recent_notifications(cur, user["id"]),
             "not_started": False,
