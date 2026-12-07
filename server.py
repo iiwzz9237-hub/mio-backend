@@ -9,6 +9,7 @@ import uuid
 import hmac
 import secrets
 import hashlib
+from http.client import HTTPSConnection, HTTPException
 
 from collections import Counter
 from contextlib import contextmanager
@@ -1009,17 +1010,17 @@ def claim_game_reward(user):
             return jsonify(ok=False, error='withdrawal_pending', **wallet), 409
         cur.execute("""
             SELECT EXISTS (SELECT 1 FROM withdraw_queue q WHERE user_id=%s AND status=2
-                AND amount > 0 AND (to_jsonb(q)->>'mio_auto_settled') IS DISTINCT FROM 'false')
-                OR EXISTS (
-                    SELECT 1 FROM public.mio_manual_withdrawals
-                    WHERE user_id=%s
-                    AND status='completed' AND amount>0
-                ) AS withdrawn,
+                AND amount > 0 AND (to_jsonb(q)->>'mio_auto_settled') IS DISTINCT FROM 'false') AS withdrawn,
+                to_regclass('public.mio_manual_withdrawals') IS NOT NULL AS manual_present,
                 EXISTS (SELECT 1 FROM freemeowie_mines_shared.rounds WHERE user_id=%s AND status='active')
                 OR EXISTS (SELECT 1 FROM freemeowie_mines_shared.barrels WHERE user_id=%s AND status='active')
                 AS stake_in_play
-        """, (uid, uid, uid, uid))
+        """, (uid, uid, uid))
         checks = cur.fetchone()
+        if not checks['withdrawn'] and checks['manual_present']:
+            cur.execute("""SELECT EXISTS (SELECT 1 FROM public.mio_manual_withdrawals
+                           WHERE user_id=%s AND status='completed' AND amount>0) AS withdrawn""", (uid,))
+            checks['withdrawn'] = cur.fetchone()['withdrawn']
         if not checks['withdrawn']:
             return jsonify(ok=False, error='no_withdrawal', **wallet), 409
         if checks['stake_in_play']:
@@ -1083,12 +1084,50 @@ def api_invite_link(user):
     })
 
 
+def current_telegram_username(uid):
+    # initData can still be valid after the user changed or removed a username.
+    # Read the private chat only for an ID payout, outside the DB transaction.
+    connection = HTTPSConnection("api.telegram.org", timeout=5)
+    try:
+        connection.request("POST", f"/bot{BOT_TOKEN}/getChat",
+                           body=json.dumps({"chat_id": uid}).encode(),
+                           headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise OSError("Telegram profile unavailable")
+        payload = json.loads(response.read())
+        chat = payload.get("result") if isinstance(payload, dict) else None
+        if (not isinstance(chat, dict) or not payload.get("ok")
+                or chat.get("id") != uid or chat.get("type") != "private"):
+            raise ValueError("Invalid Telegram profile")
+        return chat.get("username")
+    finally:
+        connection.close()
+
+
+def normalized_card(value):
+    if not isinstance(value, str):
+        return None
+    digits = value.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+    digits = re.sub(r"[\s-]", "", digits)
+    return digits if re.fullmatch(r"[0-9]{10,20}", digits) else None
+
+
 def create_withdrawal(user, target, withdraw_type):
     with db_transaction() as cur:
         row = get_user_row(cur, user["id"], lock=True)
 
         if not row:
             return jsonify({"ok": False, "error": "not_started"}), 403
+
+        if withdraw_type == "card":
+            cur.execute("SELECT card FROM mio_cards.profile(%s)", (user["id"],))
+            profile = cur.fetchone()
+            if not profile:
+                return jsonify(ok=False, error="card_required"), 400
+            if not target or target != profile["card"]:
+                return jsonify(ok=False, error="card_mismatch"), 400
+            target = profile["card"]
 
         pending = get_pending_withdrawal(cur, user["id"])
 
@@ -1127,32 +1166,24 @@ def create_withdrawal(user, target, withdraw_type):
 @authenticated
 def api_withdraw(user):
     target = json_body().get("target")
-
-    if not isinstance(target, str):
-        return jsonify({"ok": False, "error": "invalid_target"}), 400
-
-    target = target.strip()
-
-    if not re.fullmatch(r"@[A-Za-z0-9_]{1,32}", target):
-        return jsonify({"ok": False, "error": "invalid_target"}), 400
-
-    return create_withdrawal(user, target, "id")
+    signed_name = user.get("username")
+    name = target.strip().removeprefix("@") if isinstance(target, str) else ""
+    if (not isinstance(signed_name, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,32}", name)
+            or name.lower() != signed_name.lower()):
+        return jsonify(ok=False, error="own_username_required"), 400
+    try:
+        current = current_telegram_username(user["id"])
+    except (HTTPException, OSError, ValueError):
+        return jsonify(ok=False, error="network"), 503
+    if not isinstance(current, str) or current.lower() != name.lower():
+        return jsonify(ok=False, error="own_username_required"), 400
+    return create_withdrawal(user, "@" + current, "id")
 
 
 @app.route("/api/withdraw-bank", methods=["POST"])
 @authenticated
 def api_withdraw_bank(user):
-    card = json_body().get("card")
-
-    if not isinstance(card, str):
-        return jsonify({"ok": False, "error": "invalid_card"}), 400
-
-    card = card.strip()
-
-    if not re.fullmatch(r"[0-9]{10,20}", card):
-        return jsonify({"ok": False, "error": "invalid_card"}), 400
-
-    return create_withdrawal(user, card, "card")
+    return create_withdrawal(user, normalized_card(json_body().get("card")), "card")
 
 
 @app.route("/api/withdraw-status")
