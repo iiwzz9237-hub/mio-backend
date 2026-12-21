@@ -48,7 +48,7 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
 
 app = Flask(__name__)
-CORS(app)
+CORS(app, resources={r"^/(?!api/shop/).*": {"origins":"*"}})
 app.logger.setLevel(logging.INFO)
 
 IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
@@ -582,6 +582,8 @@ def verify_init_data(init_data):
             "id": user_id,
             "username": user.get("username"),
             "first_name": user.get("first_name"),
+            "last_name": user.get("last_name"),
+            "photo_url": user.get("photo_url"),
         }
 
     except (ValueError, TypeError):
@@ -611,6 +613,10 @@ def authenticated(view):
         return view(user, *args, **kwargs)
 
     return wrapped
+
+
+from shop_api25 import register as register_shop25
+register_shop25(app, authenticated, db_transaction, BOT_USERNAME)
 
 
 def json_body():
