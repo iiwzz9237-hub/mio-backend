@@ -130,7 +130,7 @@ def account_and_round(cur, uid):
     return cur.fetchone()
 
 
-def snapshot(enabled, balance_cap, hand=None, withdrawal_pending=False, balance=None):
+def snapshot(enabled, hand=None, withdrawal_pending=False, balance=None):
     visible = None
     if hand:
         active = hand['status'] == 'active'
@@ -141,7 +141,7 @@ def snapshot(enabled, balance_cap, hand=None, withdrawal_pending=False, balance=
                        if active else 0)
         if not active:
             visible['bombs'] = hand['bombs']
-    return jsonify(ok=True, play_enabled=enabled, entry_limit=ENTRY_LIMIT, balance_cap=balance_cap,
+    return jsonify(ok=True, play_enabled=enabled, entry_limit=ENTRY_LIMIT,
                    withdrawal_pending=withdrawal_pending, round=visible, balance=balance)
 
 
@@ -166,7 +166,7 @@ def start(cur, account, hand, body):
     return hand_id
 
 
-def play(cur, account, hand, action, body, balance_cap):
+def play(cur, account, hand, action, body):
     if (not hand or str(hand['id']) != body['round_id'] or hand['status'] != 'active'
             or len(hand['opened']) != body['opened_count']):
         raise MinesError('round_changed')
@@ -193,9 +193,7 @@ def play(cur, account, hand, action, body, balance_cap):
     if status in ('collected', 'won', 'cancelled'):
         gross = (hand['stake'] if status == 'cancelled' else
                  gross_payout(hand['stake'], len(hand['bombs']), len(opened)))
-        if status == 'cancelled' and gross + (account['balance'] or 0) > balance_cap:
-            raise MinesError('refund_capacity')
-        payout = min(gross, max(0, balance_cap - (account['balance'] or 0)))
+        payout = gross
         cur.execute("UPDATE users SET balance = COALESCE(balance,0) + %s WHERE user_id = %s",
                     (payout, account['user_id']))
     cur.execute("""
@@ -206,18 +204,18 @@ def play(cur, account, hand, action, body, balance_cap):
     return str(hand['id'])
 
 
-def expire_mine(cur, uid, get_user_row, balance_cap):
+def expire_mine(cur, uid, get_user_row):
     account = get_user_row(cur, uid, lock=True)
     state = account_and_round(cur, uid)
     hand = state['hand']
     if (hand and hand['status'] == 'active' and hand['expired']
             and not automatic_withdrawal_pending(cur, uid) and not manual_withdrawal_pending(cur, uid)):
-        play(cur, account, hand, 'leave', dict(round_id=hand['id'], opened_count=len(hand['opened'])), balance_cap)
+        play(cur, account, hand, 'leave', dict(round_id=hand['id'], opened_count=len(hand['opened'])))
         return account_and_round(cur, uid)
     return state
 
 
-def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
+def mines_blueprint(authenticated, db_transaction, get_user_row):
     routes = Blueprint('mines', __name__, url_prefix='/api/mines/v2')
 
     @routes.after_request
@@ -243,9 +241,9 @@ def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
             pending = (automatic_withdrawal_pending(cur, user['id']) or
                        manual_withdrawal_pending(cur, user['id']))
             if hand and hand['status'] == 'active' and hand['expired'] and not pending:
-                account = expire_mine(cur, uid, get_user_row, balance_cap)
+                account = expire_mine(cur, uid, get_user_row)
                 hand = account['hand']
-            return snapshot(enabled, balance_cap, hand, pending, int(account["balance"] or 0))
+            return snapshot(enabled, hand, pending, int(account["balance"] or 0))
 
     @routes.post('/<action>')
     @authenticated
@@ -271,7 +269,7 @@ def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
             if receipt is not None:
                 if receipt != record:
                     raise MinesError('request_conflict')
-                return snapshot(enabled, balance_cap, hand,
+                return snapshot(enabled, hand,
                                 automatic_withdrawal_pending(cur, uid) or manual_withdrawal_pending(cur, uid),
                                 int(account["balance"] or 0))
 
@@ -283,17 +281,17 @@ def mines_blueprint(authenticated, db_transaction, get_user_row, balance_cap):
             if automatic_withdrawal_pending(cur, uid) or manual_withdrawal_pending(cur, uid):
                 raise MinesError('withdrawal_pending')
             if hand and hand['status'] == 'active' and hand['expired'] and action != 'leave':
-                play(cur, account, hand, 'leave', dict(round_id=hand['id'], opened_count=len(hand['opened'])), balance_cap)
+                play(cur, account, hand, 'leave', dict(round_id=hand['id'], opened_count=len(hand['opened'])))
                 return jsonify(ok=False, error='round_changed'), 409
             if action == 'start':
                 hand_id = start(cur, account, hand, body)
             else:
-                hand_id = play(cur, account, hand, action, body, balance_cap)
+                hand_id = play(cur, account, hand, action, body)
             cur.execute("""
                 INSERT INTO freemeowie_mines_shared.requests (user_id, request_id, command, round_id)
                 VALUES (%s,%s,%s,%s)
             """, (uid, body['request_id'], Json(record), hand_id))
             updated = account_and_round(cur, uid)
-            return snapshot(enabled, balance_cap, updated['hand'],
+            return snapshot(enabled, updated['hand'],
                             balance=int(updated["balance"] or 0))
     return routes

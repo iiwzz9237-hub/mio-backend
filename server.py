@@ -9,7 +9,6 @@ import uuid
 import hmac
 import secrets
 import hashlib
-from http.client import HTTPSConnection, HTTPException
 
 from collections import Counter
 from contextlib import contextmanager
@@ -24,6 +23,7 @@ from psycopg2.extras import RealDictCursor, Json
 
 from flask import Flask, g, has_request_context, request, jsonify
 from flask_cors import CORS
+from flask.json.provider import DefaultJSONProvider
 
 from mines import (MinesError, automatic_withdrawal_pending, expire_mine, is_uuid,
                    manual_withdrawal_pending, mines_blueprint)
@@ -47,18 +47,34 @@ if not DATABASE_URL:
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
 
+
+
+def exact_integers(value):
+    """Preserve integers which cannot make a JSON round trip through JS Number."""
+    if type(value) is int and abs(value) > 2**53 - 1:
+        return str(value)
+    if isinstance(value, dict):
+        return {k: exact_integers(v) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [exact_integers(v) for v in value]
+    return value
+
+
+class WalletJSON(DefaultJSONProvider):
+    def dumps(self, obj, **kwargs):
+        return super().dumps(exact_integers(obj), **kwargs)
+
+
 app = Flask(__name__)
+app.json = WalletJSON(app)
 CORS(app, resources={r"^/(?!api/shop/).*": {"origins":"*"}})
 app.logger.setLevel(logging.INFO)
 
 IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
 GAME_REWARD_AMOUNT = 20000
-BALANCE_CAP = 500000
 DAILY_AMOUNT = 340000
-DAILY_BALANCE_CAP = BALANCE_CAP
 
-NORMAL_TRANSFER_DELAY = 35
 BANK_TRANSFER_DELAY = 300
 
 GAME_COOLDOWN = timedelta(hours=48)
@@ -145,7 +161,7 @@ def start_request_timer():
 
 @app.after_request
 def log_request_time(response):
-    if request.endpoint in {"api_user", "claim_game_reward"}:
+    if request.endpoint in {"api_user", "claim_game_reward", "api_withdraw_status", "api_withdraw_bank"}:
         response.headers["Cache-Control"] = "private, no-store"
     elapsed = (time.perf_counter() - g.request_started) * 1000
     action = (request.view_args or {}).get("action")
@@ -318,7 +334,6 @@ def init_database():
         """)
 
         for method, delay in (
-            ("normal", NORMAL_TRANSFER_DELAY),
             ("card", BANK_TRANSFER_DELAY),
         ):
             cur.execute("""
@@ -497,6 +512,10 @@ def ensure_doz_database():
 
 @app.errorhandler(psycopg2.Error)
 def database_error(error):
+    if error.pgcode == "22003":
+        return jsonify(ok=False, error="amount_overflow"), 409
+    if error.pgcode == "23514":
+        return jsonify(ok=False, error="financial_lock"), 409
     app.logger.warning("Database operation failed type=%s sqlstate=%s",
                        type(error).__name__, error.pgcode or "-")
 
@@ -727,11 +746,16 @@ def withdrawal_payload(cur, row):
         return result
 
     if status_code == 1:
+        cur.execute("SELECT EXISTS(SELECT FROM mio27.attempts WHERE request_id=%s AND phase='review') AS review",
+                    (row["id"],))
+        review = cur.fetchone()["review"]
         result.update({
+            "review": review,
             "status": "pending",
             "position": 0,
             "wait_seconds": 0,
             "wait_text": (
+                "منتظر بررسی رسید بانک هستیم. پرداخت تکرار نمی‌شود." if review else
                 "در حال انجام مراحل بانک میویی"
                 if is_bank
                 else "در حال پردازش انتقال"
@@ -745,12 +769,7 @@ def withdrawal_payload(cur, row):
         WHERE
             status=0
             AND id <= %s
-            AND (
-                CASE
-                    WHEN withdraw_type='card' THEN 'card'
-                    ELSE 'normal'
-                END
-            ) = %s
+            AND withdraw_type = %s
     """, (row["id"], method))
 
     position = max(1, int(cur.fetchone()["position"]))
@@ -763,28 +782,21 @@ def withdrawal_payload(cur, row):
             EXTRACT(EPOCH FROM clock_timestamp())::double precision
                 AS server_now
         FROM withdraw_transfer_limits
-        WHERE method IN ('normal', 'card')
+        WHERE method='card'
     """)
 
     limits = {item["method"]: item for item in cur.fetchall()}
 
     own_limit = limits.get(method)
-    normal_limit = limits.get("normal")
 
     delay_seconds = (
         int(own_limit["delay_seconds"])
         if own_limit
-        else BANK_TRANSFER_DELAY if is_bank else NORMAL_TRANSFER_DELAY
+        else BANK_TRANSFER_DELAY
     )
 
     if own_limit:
         ready_at = float(own_limit["next_allowed_at"])
-
-        if is_bank and normal_limit:
-            ready_at = max(
-                ready_at,
-                float(normal_limit["next_allowed_at"]),
-            )
 
         cooldown_remaining = max(
             0,
@@ -931,7 +943,6 @@ def get_game_state(cur, user_id, balance, now=None):
     remaining_seconds = 0
     next_play_at = None
     balance = int(balance)
-    balance_limit_reached = balance >= BALANCE_CAP
 
     if latest:
         next_play_at = latest["next_play_at"]
@@ -946,10 +957,7 @@ def get_game_state(cur, user_id, balance, now=None):
             GAME_ENABLED
             and remaining_seconds == 0
             and pending is None
-            and not balance_limit_reached
         ),
-        "balance_cap": BALANCE_CAP,
-        "balance_limit_reached": balance_limit_reached,
         "withdrawal_pending": pending is not None,
         "remaining_seconds": remaining_seconds,
         "next_play_at": next_play_at.timestamp() if next_play_at else None,
@@ -1090,27 +1098,6 @@ def api_invite_link(user):
     })
 
 
-def current_telegram_username(uid):
-    # initData can still be valid after the user changed or removed a username.
-    # Read the private chat only for an ID payout, outside the DB transaction.
-    connection = HTTPSConnection("api.telegram.org", timeout=5)
-    try:
-        connection.request("POST", f"/bot{BOT_TOKEN}/getChat",
-                           body=json.dumps({"chat_id": uid}).encode(),
-                           headers={"Content-Type": "application/json"})
-        response = connection.getresponse()
-        if response.status != 200:
-            raise OSError("Telegram profile unavailable")
-        payload = json.loads(response.read())
-        chat = payload.get("result") if isinstance(payload, dict) else None
-        if (not isinstance(chat, dict) or not payload.get("ok")
-                or chat.get("id") != uid or chat.get("type") != "private"):
-            raise ValueError("Invalid Telegram profile")
-        return chat.get("username")
-    finally:
-        connection.close()
-
-
 def normalized_card(value):
     if not isinstance(value, str):
         return None
@@ -1119,21 +1106,32 @@ def normalized_card(value):
     return digits if re.fullmatch(r"[0-9]{10,20}", digits) else None
 
 
-def create_withdrawal(user, target, withdraw_type):
+def create_withdrawal(user, target, withdraw_type, expected, request_id):
+    if withdraw_type != "card":
+        return jsonify(ok=False, error="invalid_method"), 400
+    if not is_uuid(request_id):
+        return jsonify(ok=False, error="invalid_request_id"), 400
     with db_transaction() as cur:
         row = get_user_row(cur, user["id"], lock=True)
 
         if not row:
             return jsonify({"ok": False, "error": "not_started"}), 403
 
-        if withdraw_type == "card":
-            cur.execute("SELECT card FROM mio_cards.profile(%s)", (user["id"],))
-            profile = cur.fetchone()
-            if not profile:
-                return jsonify(ok=False, error="card_required"), 400
-            if not target or target != profile["card"]:
-                return jsonify(ok=False, error="card_mismatch"), 400
-            target = profile["card"]
+        if request_id:
+            cur.execute("""SELECT id,user_id,amount,status,withdraw_type,target_username
+                         FROM withdraw_queue WHERE user_id=%s AND bank_request_id=%s""",
+                        (user["id"], request_id))
+            prior = cur.fetchone()
+            if prior:
+                if prior['target_username'] != target or str(prior['amount']) != str(expected):
+                    return jsonify(ok=False, error="invalid_request_id"), 409
+                return jsonify(ok=True, replayed=True, **withdrawal_payload(cur, prior))
+        cur.execute("SELECT card FROM mio_cards.profile(%s)", (user["id"],))
+        profile = cur.fetchone()
+        if not profile:
+            return jsonify(ok=False, error="card_required"), 400
+        if not target or target != profile["card"]:
+            return jsonify(ok=False, error="card_mismatch"), 400
 
         pending = get_pending_withdrawal(cur, user["id"])
 
@@ -1146,20 +1144,24 @@ def create_withdrawal(user, target, withdraw_type):
 
         if balance <= 0:
             return jsonify({"ok": False, "error": "zero_balance"}), 400
+        if str(expected) != str(balance):
+            return jsonify(ok=False, error="amount_changed", balance=balance), 409
+        if manual_withdrawal_pending(cur, user["id"]):
+            return jsonify(ok=False, error="withdrawal_pending"), 409
 
         cur.execute("""
             INSERT INTO withdraw_queue (
                 user_id, target_username, amount,
-                withdraw_type, status, created_time
+                withdraw_type, status, created_time, bank_request_id
             )
-            VALUES (%s, %s, %s, %s, 0, %s)
+            VALUES (%s, %s, %s, %s, 0, %s, %s)
             RETURNING id, user_id, amount, status, withdraw_type
         """, (
             user["id"],
             target,
             balance,
             withdraw_type,
-            time.time(),
+            time.time(), request_id,
         ))
 
         result = withdrawal_payload(cur, cur.fetchone())
@@ -1168,28 +1170,14 @@ def create_withdrawal(user, target, withdraw_type):
     return jsonify(result)
 
 
-@app.route("/api/withdraw", methods=["POST"])
-@authenticated
-def api_withdraw(user):
-    target = json_body().get("target")
-    signed_name = user.get("username")
-    name = target.strip().removeprefix("@") if isinstance(target, str) else ""
-    if (not isinstance(signed_name, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,32}", name)
-            or name.lower() != signed_name.lower()):
-        return jsonify(ok=False, error="own_username_required"), 400
-    try:
-        current = current_telegram_username(user["id"])
-    except (HTTPException, OSError, ValueError):
-        return jsonify(ok=False, error="network"), 503
-    if not isinstance(current, str) or current.lower() != name.lower():
-        return jsonify(ok=False, error="own_username_required"), 400
-    return create_withdrawal(user, "@" + current, "id")
-
-
 @app.route("/api/withdraw-bank", methods=["POST"])
 @authenticated
 def api_withdraw_bank(user):
-    return create_withdrawal(user, normalized_card(json_body().get("card")), "card")
+    body = json_body()
+    if set(body) != {"card", "amount", "request_id"} or body["amount"] is None:
+        return jsonify(ok=False, error="invalid_input"), 400
+    return create_withdrawal(user, normalized_card(body.get("card")), "card",
+                             body.get("amount"), body.get("request_id"))
 
 
 @app.route("/api/withdraw-status")
@@ -1259,10 +1247,7 @@ def api_daily_enable(user):
                 "error": "withdrawal_pending",
             }), 409
 
-        daily_credit = max(
-            0,
-            min(DAILY_AMOUNT, DAILY_BALANCE_CAP - current_balance),
-        )
+        daily_credit = DAILY_AMOUNT
 
         cur.execute("""
             UPDATE users
@@ -1346,13 +1331,6 @@ def api_game_play(user):
                 "error": "withdrawal_pending",
             }), 409
 
-        if balance >= BALANCE_CAP:
-            return jsonify({
-                **game_state,
-                "ok": False,
-                "error": "balance_limit_reached",
-            }), 409
-
         if game_state["remaining_seconds"] > 0:
             return jsonify({
                 **game_state,
@@ -1362,7 +1340,7 @@ def api_game_play(user):
 
         symbols = [secrets.choice(GAME_SYMBOLS) for _ in range(3)]
         nominal_reward = calculate_game_reward(symbols)
-        reward = min(nominal_reward, max(0, BALANCE_CAP - balance))
+        reward = nominal_reward
         next_play_at = now + GAME_COOLDOWN
 
         cur.execute("""
@@ -1639,7 +1617,6 @@ def handle_doz(user, action, *, maintenance=False):
                 "ok": True,
                 "server_time": now,
                 "balance": balance,
-                "balance_cap": BALANCE_CAP,
                 "win_reward": DOZ_WIN_REWARD,
                 "draw_reward": DOZ_DRAW_REWARD,
                 "reward_configured": DOZ_WIN_REWARD is not None,
@@ -1653,7 +1630,6 @@ def handle_doz(user, action, *, maintenance=False):
                     and remaining > 0
                     and seconds == 0
                     and not pending
-                    and balance < BALANCE_CAP
                     and DOZ_WIN_REWARD is not None
                 ),
                 "round": doz_public_round(round_data),
@@ -1721,8 +1697,6 @@ def handle_doz(user, action, *, maintenance=False):
             if pending:
                 return fail("withdrawal_pending")
 
-            if user_balance(row) >= BALANCE_CAP:
-                return fail("balance_limit_reached")
 
             if series["used"] >= DOZ_SERIES_SIZE:
                 return fail("doz_cooldown", 429)
@@ -1883,10 +1857,7 @@ def handle_doz(user, action, *, maintenance=False):
                 else DOZ_DRAW_REWARD if outcome == "draw" else 0
             )
 
-            reward = min(
-                nominal,
-                max(0, BALANCE_CAP - user_balance(row)),
-            )
+            reward = nominal
 
             if reward:
                 cur.execute("""
@@ -1922,8 +1893,8 @@ def api_doz_action(user, action):
     return handle_doz(user, action)
 
 
-app.register_blueprint(barrels_blueprint(authenticated, db_transaction, get_user_row, BALANCE_CAP))
-app.register_blueprint(mines_blueprint(authenticated, db_transaction, get_user_row, BALANCE_CAP))
+app.register_blueprint(barrels_blueprint(authenticated, db_transaction, get_user_row))
+app.register_blueprint(mines_blueprint(authenticated, db_transaction, get_user_row))
 
 
 # ================= STARTUP =================
@@ -1949,7 +1920,7 @@ def expire_games():
             else:
                 settle = expire_mine if row['game'] == 'mines' else expire_barrel
                 with db_transaction() as cur:
-                    settle(cur, row['user_id'], get_user_row, BALANCE_CAP)
+                    settle(cur, row['user_id'], get_user_row)
         except MinesError as error:
             app.logger.warning("Deferred expired %s round: %s", row['game'], error.code)
         except psycopg2.Error:

@@ -13,15 +13,13 @@ def result_for(level, special_slot, picked, stake):
     return ('won', stake * percent // 100) if won else ('lost', 0)
 
 
-def settle(cur, account, hand, slot, cap):
+def settle(cur, account, hand, slot):
     balance = account['balance'] or 0
     if slot is None:
         status, payout = 'cancelled', hand['stake']
-        if payout + balance > cap:
-            raise MinesError('refund_capacity')
     else:
         status, gross = result_for(hand['level'], hand['special_slot'], slot, hand['stake'])
-        payout = min(gross, max(0, cap - balance))
+        payout = gross
     cur.execute("""
         UPDATE freemeowie_mines_shared.barrels SET status=%s, payout=%s, picked=%s,
             ended_at=clock_timestamp() WHERE id=%s AND user_id=%s AND status='active'
@@ -49,14 +47,14 @@ def pending(cur, uid):
     return automatic_withdrawal_pending(cur, uid) or manual_withdrawal_pending(cur, uid)
 
 
-def expire_barrel(cur, uid, get_user_row, cap):
+def expire_barrel(cur, uid, get_user_row):
     account = get_user_row(cur, uid, lock=True)
     hand = latest(cur, uid)
     if hand and hand['status'] == 'active' and hand['expired'] and not pending(cur, uid):
-        settle(cur, account, hand, None, cap)
+        settle(cur, account, hand, None)
 
 
-def barrels_blueprint(authenticated, db_transaction, get_user_row, cap):
+def barrels_blueprint(authenticated, db_transaction, get_user_row):
     routes = Blueprint('barrels', __name__, url_prefix='/api/barrels')
 
     @routes.errorhandler(MinesError)
@@ -103,7 +101,7 @@ def barrels_blueprint(authenticated, db_transaction, get_user_row, cap):
             if hand and hand['status'] == 'active' and hand['expired']:
                 if pending(cur, uid):
                     raise MinesError('withdrawal_pending')
-                settle(cur, account, hand, None, cap)
+                settle(cur, account, hand, None)
                 if action == 'pick':
                     return jsonify(ok=False, error='round_changed'), 409
             if action == 'status':
@@ -148,6 +146,6 @@ def barrels_blueprint(authenticated, db_transaction, get_user_row, cap):
                     raise MinesError('round_changed')
                 if pending(cur, uid):
                     raise MinesError('withdrawal_pending')
-                settle(cur, account, hand, slot, cap)
+                settle(cur, account, hand, slot)
             return snapshot()
     return routes
