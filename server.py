@@ -636,6 +636,8 @@ def authenticated(view):
 
 from shop_api25 import register as register_shop25
 register_shop25(app, authenticated, db_transaction, BOT_USERNAME)
+from chat28 import register as register_chat28
+register_chat28(app, authenticated, db_transaction)
 
 
 def json_body():
