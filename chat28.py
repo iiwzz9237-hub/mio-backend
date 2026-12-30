@@ -36,7 +36,7 @@ def identity(user):
 
 
 def person(uid, name, photo):
-    return dict(uid=uid, name=name, photo=photo, dev=uid == DEVELOPER)
+    return dict(uid=uid, name=name, photo=photo, dev=uid == DEVELOPER, bot=uid == 0)
 
 
 # Count only up to 101, but find replies independently even when far down the backlog.
@@ -99,7 +99,7 @@ def messages(cur, uid, select, args):
         if row['parent']:
             msg['quote'] = (dict(id=row['parent'], removed=True) if row['p_removed'] else
                             dict(id=row['parent'], uid=row['p_uid'], body=row['snippet'], name=row['p_name'],
-                                 dev=row['p_uid'] == DEVELOPER))
+                                 dev=row['p_uid'] == DEVELOPER, bot=row['p_uid'] == 0))
         result.append(msg)
     return result
 
@@ -131,6 +131,8 @@ def profile(cur, target):
     who = cur.fetchone()
     if not who:
         raise Denied('missing', 404)
+    if target == 0:
+        return dict(member=person(0,'Meowie','./meowie29.webp'),bio='بات میویی مینی اپ Freemeowie')
     # Older deployments can create individual game tables lazily.
     tables = dict(mines='freemeowie_mines_shared.rounds',
                   barrels='freemeowie_mines_shared.barrels',
@@ -148,6 +150,35 @@ def profile(cur, target):
     return dict(member=person(target, who['name'], who['photo']),
                 joined=who['joined_at'].isoformat(), total=sum(counts.values()),
                 game=favorite if counts[favorite] else None, hands=counts[favorite])
+
+
+def is_meow(text):
+    return text.replace('ي','ی') == 'میو'
+
+
+def meow_reply(cur, uid, mid, rev):
+    # The chat room is already locked. Lock the wallet before reading the clock.
+    cur.execute("SELECT balance FROM public.users WHERE user_id=%s FOR UPDATE", (uid,))
+    if not cur.fetchone():
+        raise Denied('not_started', 403)
+    cur.execute("""WITH moment AS (SELECT clock_timestamp() AS t)
+        SELECT t, COALESCE(ceil(extract(epoch FROM (
+        (SELECT awarded_at FROM mio28.meow29 WHERE uid=%s ORDER BY awarded_at DESC LIMIT 1)
+        + interval '5 minutes' - t))),0)::integer AS wait FROM moment""", (uid,))
+    clock = cur.fetchone()
+    if clock['wait'] > 0:
+        minutes, seconds = divmod(clock['wait'], 60)
+        answer = f"🐱 هنوز میوت نمیاد..\n⏳ باید {minutes}:{seconds:02d} صبر کنی"
+    else:
+        cur.execute("""UPDATE public.users SET balance=COALESCE(balance,0)+10000
+                      WHERE user_id=%s RETURNING balance""", (uid,))
+        balance = int(cur.fetchone()['balance'])
+        cur.execute("""INSERT INTO mio28.meow29(mid,uid,awarded_at,balance_after)
+                    VALUES(%s,%s,%s,%s)""", (mid,uid,clock['t'],balance))
+        answer = (f"10,000 میو پوینت گرفتی 🐾\n💰 میو پوینت هات : {balance:,} 🪙\n"
+                  "⏳ بعد از 5:00 میتونی دوباره میو میو کنی")
+    cur.execute("""INSERT INTO mio28.messages(rev,uid,nonce,body,parent,target)
+                  VALUES(%s,0,%s,%s,%s,%s)""", (rev, f'meow29_{mid}',answer,mid,uid))
 
 
 def change(cur, uid, op, body):
@@ -184,7 +215,7 @@ def change(cur, uid, op, body):
         command = ' '.join(text.split())
         notice = command in COMMANDS and mid != 0
         if notice:
-            if uid != DEVELOPER or target == DEVELOPER:
+            if uid != DEVELOPER or target in (0, DEVELOPER):
                 raise Denied('forbidden', 403)
             muted = COMMANDS[command]
             cur.execute("UPDATE mio28.members SET muted=%s WHERE uid=%s", (muted, target))
@@ -199,6 +230,9 @@ def change(cur, uid, op, body):
             cur.execute("INSERT INTO mio28.moderation(mid,actor,target,muted) VALUES (%s,%s,%s,%s)",
                         (mid, uid, target, muted))
         cur.execute("UPDATE mio28.members SET last_post=clock_timestamp() WHERE uid=%s", (uid,))
+        if is_meow(text):
+            rev += 1
+            meow_reply(cur, uid, mid, rev)
     elif op == 'react':
         emoji = body.get('emoji')
         if actor['tapped']:
@@ -264,7 +298,17 @@ def handle(cur, user, op, body):
     if op not in ('send', 'react', 'delete'):
         raise Denied()
     mid = change(cur, uid, op, body)
-    return dict(item=messages(cur, uid, "SELECT * FROM mio28.messages WHERE id=%s", (mid,))[0])
+    item = messages(cur, uid, "SELECT * FROM mio28.messages WHERE id=%s", (mid,))[0]
+    result = dict(item=item)
+    if op == 'send' and is_meow(item.get('body','')):
+        replies = messages(cur,uid,"SELECT * FROM mio28.messages WHERE uid=0 AND nonce=%s",(f'meow29_{mid}',))
+        if replies:
+            result['bot_reply'] = replies[0]
+            cur.execute("SELECT balance FROM public.users WHERE user_id=%s",(uid,))
+            account=cur.fetchone()
+            if account:
+                result['balance']=int(account['balance'] or 0)
+    return result
 
 
 def register(app, authenticated, db_transaction):
