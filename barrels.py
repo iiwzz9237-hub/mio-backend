@@ -3,7 +3,7 @@ import os
 from secrets import randbelow
 
 from flask import Blueprint, jsonify, request
-from mines import (ENTRY_LIMIT, MinesError, automatic_withdrawal_pending,
+from mines import (MAX_STAKE, MinesError, automatic_withdrawal_pending,
                    integer_between, is_uuid, manual_withdrawal_pending)
 
 
@@ -81,7 +81,7 @@ def barrels_blueprint(authenticated, db_transaction, get_user_row):
                 raise MinesError('invalid_input', 400)
             if action == 'start':
                 if (not is_uuid(body['request_id']) or body['level'] not in ('easy','hard')
-                        or not integer_between(body['stake'], 1, ENTRY_LIMIT-1)
+                        or not integer_between(body['stake'], 1, MAX_STAKE)
                         or body['previous_round'] is not None and not is_uuid(body['previous_round'])):
                     raise MinesError('invalid_input', 400)
             elif not is_uuid(body['round_id']) or action == 'pick' and not integer_between(body['slot'],0,2):
@@ -96,7 +96,7 @@ def barrels_blueprint(authenticated, db_transaction, get_user_row):
             def snapshot():
                 visible = {k: hand[k] for k in ('id','status','stake','level','picked','payout')} if hand else None
                 return jsonify(ok=True, round=visible, balance=int(account['balance'] or 0),
-                               play_enabled=enabled, entry_limit=ENTRY_LIMIT)
+                               play_enabled=enabled, max_stake=MAX_STAKE)
 
             if hand and hand['status'] == 'active' and hand['expired']:
                 if pending(cur, uid):
@@ -118,8 +118,6 @@ def barrels_blueprint(authenticated, db_transaction, get_user_row):
                     raise MinesError('round_changed')
                 if pending(cur, uid):
                     raise MinesError('withdrawal_pending')
-                if (account['balance'] or 0) >= ENTRY_LIMIT:
-                    raise MinesError('entry_limit')
                 if (account['balance'] or 0) < stake:
                     raise MinesError('insufficient_balance')
                 cur.execute("""INSERT INTO freemeowie_mines_shared.barrels(id,user_id,level,stake,special_slot)
@@ -128,8 +126,8 @@ def barrels_blueprint(authenticated, db_transaction, get_user_row):
                 if cur.rowcount != 1:
                     raise MinesError('request_conflict')
                 cur.execute("""UPDATE users SET balance=balance-%s WHERE user_id=%s
-                               AND balance >= %s AND balance < %s RETURNING balance""",
-                            (stake, uid, stake, ENTRY_LIMIT))
+                               AND balance >= %s RETURNING balance""",
+                            (stake, uid, stake))
                 row = cur.fetchone()
                 if not row:
                     raise MinesError('insufficient_balance')

@@ -8,7 +8,7 @@ from flask import Blueprint, jsonify, request
 from psycopg2.extras import Json
 
 
-ENTRY_LIMIT = 480_000
+MAX_STAKE = 479_999
 rng = SystemRandom()
 
 
@@ -45,7 +45,7 @@ def validate_command(action, body):
     if not is_uuid(body['request_id']):
         raise MinesError('invalid_input', 400)
     if action == 'start':
-        valid = (integer_between(body['stake'], 1, ENTRY_LIMIT - 1)
+        valid = (integer_between(body['stake'], 1, MAX_STAKE)
                  and integer_between(body['bomb_count'], 1, 24)
                  and (body['previous_round'] is None or is_uuid(body['previous_round'])))
     else:
@@ -141,7 +141,7 @@ def snapshot(enabled, hand=None, withdrawal_pending=False, balance=None):
                        if active else 0)
         if not active:
             visible['bombs'] = hand['bombs']
-    return jsonify(ok=True, play_enabled=enabled, entry_limit=ENTRY_LIMIT,
+    return jsonify(ok=True, play_enabled=enabled, max_stake=MAX_STAKE,
                    withdrawal_pending=withdrawal_pending, round=visible, balance=balance)
 
 
@@ -155,8 +155,8 @@ def start(cur, account, hand, body):
         raise MinesError('insufficient_balance')
     cur.execute("""
         UPDATE users SET balance = balance - %s
-        WHERE user_id = %s AND balance >= %s AND balance < %s
-    """, (stake, uid, stake, ENTRY_LIMIT))
+        WHERE user_id = %s AND balance >= %s
+    """, (stake, uid, stake))
     if cur.rowcount != 1:
         raise MinesError('insufficient_balance')
     hand_id = str(uuid4())
@@ -273,8 +273,6 @@ def mines_blueprint(authenticated, db_transaction, get_user_row):
                                 automatic_withdrawal_pending(cur, uid) or manual_withdrawal_pending(cur, uid),
                                 int(account["balance"] or 0))
 
-            if action == 'start' and (account['balance'] or 0) >= ENTRY_LIMIT:
-                raise MinesError('entry_limit')
             if action == 'start' and not enabled:
                 raise MinesError('read_only', 403)
             # Disabling new rounds must not strand a previously paid round.
