@@ -60,8 +60,12 @@ SELECT seen,muted,rev,
 """
 
 
-def state(cur, uid):
-    cur.execute(STATE, (uid,))
+def state(cur, uid, ticks=False):
+    query=STATE
+    if ticks:
+        query=query.replace('SELECT seen,muted,rev,','''SELECT seen,muted,rev,
+          (SELECT coalesce(max(seen),0) FROM mio28.members WHERE uid>0 AND uid<>me.user_id) AS others_seen,''')
+    cur.execute(query, (uid,))
     info = cur.fetchone()
     if not info:
         raise Denied('unavailable', 403)
@@ -80,7 +84,7 @@ def messages(cur, uid, select, args):
     WITH batch AS (""" + select + """)
     SELECT s.id,s.rev,s.uid,s.body,s.removed,s.notice,s.parent,
       floor(extract(epoch FROM s.sent)*1000)::bigint AS ts,m.name,m.photo,
-      p.uid AS p_uid,left(p.body,90) AS snippet,n.name AS p_name,p.removed AS p_removed,
+      p.uid AS p_uid,left(p.body,90) AS snippet,n.name AS p_name,n.photo AS p_photo,p.removed AS p_removed,
       (SELECT json_agg(a) FROM (
         SELECT emoji,count(*)::int AS n,bool_or(uid=%s) AS mine
         FROM mio28.reacts WHERE mid=s.id GROUP BY emoji ORDER BY count(*) DESC,emoji
@@ -96,6 +100,8 @@ def messages(cur, uid, select, args):
             continue
         msg = {k: row[k] for k in ('id', 'rev', 'ts', 'body', 'notice', 'reactions')}
         msg['sender'] = person(row['uid'], row['name'], row['photo'])
+        if row['uid']==0 and row['body'].startswith('👤 ') and row['p_uid']:
+            msg['card']=person(row['p_uid'],row['p_name'],row['p_photo'])
         if row['parent']:
             msg['quote'] = (dict(id=row['parent'], removed=True) if row['p_removed'] else
                             dict(id=row['parent'], uid=row['p_uid'], body=row['snippet'], name=row['p_name'],
@@ -153,7 +159,7 @@ def profile(cur, target):
 
 
 def is_meow(text):
-    return text.replace('ي','ی') == 'میو'
+    return ' '.join(text.replace('ي','ی').split()) in {'میو','مع','معو','میو میو'}
 
 
 def meow_reply(cur, uid, mid, rev):
@@ -181,6 +187,20 @@ def meow_reply(cur, uid, mid, rev):
                   VALUES(%s,0,%s,%s,%s,%s)""", (rev, f'meow29_{mid}',answer,mid,uid))
 
 
+def my_meows(cur, uid, mid, rev):
+    cur.execute("""SELECT m.name,u.balance,
+        to_char(m.joined_at AT TIME ZONE 'Asia/Tehran','YYYY/MM/DD') AS joined
+        FROM mio28.members m JOIN public.users u ON m.uid=u.user_id WHERE m.uid=%s""",(uid,))
+    r=cur.fetchone()
+    if not r:
+        raise Denied('not_started',403)
+    name=' '.join(r['name'].split())
+    answer=(f"👤 {name}\n💰 میو پوینت هات : {int(r['balance'] or 0):,} 🪙\n"
+            f"📅 تاریخ عضویت در چت : {r['joined']}")
+    cur.execute("""INSERT INTO mio28.messages(rev,uid,nonce,body,parent,target)
+        VALUES(%s,0,%s,%s,%s,%s)""",(rev,f'meow29_{mid}',answer,mid,uid))
+
+
 def change(cur, uid, op, body):
     # Single writer order makes committed revisions safe across Gunicorn workers.
     cur.execute("SELECT rev FROM mio28.room FOR UPDATE")
@@ -198,10 +218,10 @@ def change(cur, uid, op, body):
         replay = cur.fetchone()
         if replay:
             return replay['id']
-    if actor['muted'] and op in ('send', 'react'):
+    if actor['muted'] and op in ('send', 'react', 'edit'):
         raise Denied('muted', 403)
     if mid:
-        cur.execute("SELECT uid,notice FROM mio28.messages WHERE id=%s AND NOT removed", (mid,))
+        cur.execute("SELECT uid,notice,body,rev FROM mio28.messages WHERE id=%s AND NOT removed", (mid,))
         original = cur.fetchone()
         if not original:
             raise Denied('missing', 404)
@@ -233,6 +253,24 @@ def change(cur, uid, op, body):
         if is_meow(text):
             rev += 1
             meow_reply(cur, uid, mid, rev)
+        elif text == 'میوهام':
+            rev += 1
+            my_meows(cur,uid,mid,rev)
+    elif op == 'edit':
+        if target != uid or original['notice'] or original['body'].startswith('🎭 Se7enpk:'):
+            raise Denied('forbidden',403)
+        text=clean(body.get('text'))
+        if not text or len(text)>1000 or text.count('\n')>30 or text.startswith('🎭 Se7enpk:'):
+            raise Denied('bad_text')
+        if text == original['body']:
+            return mid
+        if number(body,'rev') != original['rev']:
+            raise Denied('stale',409)
+        if actor['rapid']:
+            raise Denied('slow',429)
+        # Editing never runs commands, changes nonce or grants a second reward.
+        cur.execute("UPDATE mio28.messages SET body=%s,rev=%s WHERE id=%s AND uid=%s",(text,rev,mid,uid))
+        cur.execute("UPDATE mio28.members SET last_post=clock_timestamp() WHERE uid=%s",(uid,))
     elif op == 'react':
         emoji = body.get('emoji')
         if actor['tapped']:
@@ -259,7 +297,7 @@ def change(cur, uid, op, body):
 
 def handle(cur, user, op, body):
     uid = user['id']
-    info = state(cur, uid)
+    info = state(cur, uid, op=='sync')
     if op == 'badge':
         return info
     if op == 'open':
@@ -267,10 +305,22 @@ def handle(cur, user, op, body):
         cur.execute("""INSERT INTO mio28.members AS m(uid,name,photo) VALUES(%s,%s,%s)
           ON CONFLICT(uid) DO UPDATE SET name=excluded.name,photo=excluded.photo
           WHERE (m.name,m.photo) IS DISTINCT FROM (excluded.name,excluded.photo)""", (uid, name, photo))
-        info = state(cur, uid)
+        info = state(cur, uid, True)
         return dict(**info, me=person(uid, name, photo), **window(cur, uid, 'around', info['first']))
     if info['muted'] is None:
         raise Denied('join', 403)
+    if op == 'viewers':
+        mid=number(body,'id')
+        after=number(body,'after')
+        cur.execute('SELECT uid FROM mio28.messages WHERE id=%s AND NOT removed',(mid,))
+        original=cur.fetchone()
+        if not original:
+            raise Denied('missing',404)
+        cur.execute('''SELECT uid,name,photo FROM mio28.members
+                       WHERE seen>=%s AND uid<>%s AND uid>%s ORDER BY uid LIMIT 31''',
+                    (mid,original['uid'],after))
+        people=cur.fetchall()
+        return dict(viewers=[person(r['uid'],r['name'],r['photo']) for r in people[:30]],more=len(people)>30)
     if op == 'profile':
         return profile(cur, number(body, 'uid'))
     if op == 'page':
@@ -279,7 +329,7 @@ def handle(cur, user, op, body):
         seen = number(body, 'seen')
         if seen > info['seen']:
             read_up_to(cur, uid, seen)
-            info = state(cur, uid)
+            info.update(state(cur, uid))
         if op == 'read':
             return info
         since = number(body, 'rev')
@@ -295,12 +345,12 @@ def handle(cur, user, op, body):
           WHERE id=%s AND uid<>%s AND NOT removed ON CONFLICT DO NOTHING""",
                     (uid, number(body, 'id'), uid))
         return {}
-    if op not in ('send', 'react', 'delete'):
+    if op not in ('send', 'react', 'delete','edit'):
         raise Denied()
     mid = change(cur, uid, op, body)
     item = messages(cur, uid, "SELECT * FROM mio28.messages WHERE id=%s", (mid,))[0]
     result = dict(item=item)
-    if op == 'send' and is_meow(item.get('body','')):
+    if op == 'send' and (is_meow(item.get('body','')) or item.get('body')=='میوهام'):
         replies = messages(cur,uid,"SELECT * FROM mio28.messages WHERE uid=0 AND nonce=%s",(f'meow29_{mid}',))
         if replies:
             result['bot_reply'] = replies[0]
